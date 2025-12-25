@@ -1,55 +1,118 @@
-# Azur Lane Painting Reconstruction
+# AzurLaneAssetBuilder
 
-This script is a modification of [Krazete's script](https://github.com/Krazete/azur-paint) and primarily addresses issues related to the positioning of faces and various special cases.
+Build reconstructed Azur Lane painting outputs from Unity AssetBundles.
 
-## Usage
+## Requirements
 
-### Setup
+- Python
+- The dependencies in `requirements.txt`
+- Access to an Azur Lane `AssetBundles` directory
 
-Arrange your files in the following structure:
+## Setup
 
-```
-Working Directory/
-├── main.py
-├── AssetBundles/
-│   ├── dependencies
-│   ├── painting/
-│   │   ├── changfeng_2           # Example painting asset
-│   │   ├── changfeng_2_tex       # Corresponding texture asset
-│   │   ├── changfeng_2_rw_tex    # Corresponding texture asset
-│   │   ├── changfeng_2_bj_tex    # Corresponding texture asset
-│   ├── paintingface/
-│   │   └── changfeng_2           # Face asset for the painting
-├── ship_skin_template.json       # Optional, for structured output
-├── ship_data_group.json          # Optional, for structured output
-└── secretary_special_ship.json   # Optional, for structured output
+Create and activate a virtual environment:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+.\.venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-   - Place `main.py` in the root of your working directory.
-   - Store painting assets under `AssetBundles/painting`.
-   - Store face assets under `AssetBundles/paintingface`.
-   - Ensure the `dependencies` file is included in the `AssetBundles` directory.
+Point the project at your asset bundle root with `.env`:
 
-### Running the Script
+```dotenv
+ASSET_BUNDLES_ROOT=G:\path\to\AssetBundles
+```
 
-- **To process all available files:**
-  
-  ```bash
-  python main.py
-  ```
-  
-- **To process a specific file:**
-  
-  ```bash
-  python main.py changfeng_2
-  ```
+Expected bundle layout:
 
-### Output
+```text
+AssetBundles/
+  dependencies
+  painting/
+  paintingface/
+```
 
-- Reconstructed paintings are saved in the `output2` folder.
-- To generate numbered filenames, add `ship_skin_template.json`, `ship_data_group.json`, and `secretary_special_ship.json` to your working directory. These files can be found [here](https://github.com/AzurLaneTools/AzurLaneData/tree/main/CN/ShareCfg).
+Optional metadata files in the repo root:
 
-## Known Issues
+- `ship_skin_template.json`
+- `ship_data_group.json`
+- `secretary_special_ship.json`
 
-- Some assets contain both censored and uncensored versions of paintings (e.g., `npcshengluyisi_5_n`); the script only processes the first version encountered.
+If present, output filenames can include numeric IDs.
 
+## Commands
+
+List available painting bundle names:
+
+```powershell
+python main.py list
+```
+
+Process one painting:
+
+```powershell
+python main.py run dafeng
+```
+
+Process all paintings:
+
+```powershell
+python main.py all
+```
+
+Equivalent explicit batch form:
+
+```powershell
+python main.py run --all
+```
+
+Extract background layers for one painting:
+
+```powershell
+python main.py bg dafeng
+```
+
+Extract background layers for all paintings:
+
+```powershell
+python main.py bg --all
+```
+
+Print tracebacks for failures:
+
+```powershell
+python main.py --debug run dafeng
+```
+
+Running without a subcommand defaults to the resumable full batch:
+
+```powershell
+python main.py
+```
+
+## What To Expect
+
+- Reconstructed painting images are written to `output/`
+- Background-only extracts are written to `output/bg/`
+- Full batch status is written to `output/all.log`
+- Background batch status is written to `output/bg-all.log`
+
+Batch behavior:
+
+- `all` and `run --all` resume from `output/all.log`
+- `bg --all` resumes from `output/bg-all.log`
+- Entries already marked `OK` are skipped on later runs
+- Failed entries continue to the next item instead of stopping the batch
+
+## Common Issues
+
+`No Unity assets were loaded from "...\\dependencies"`
+
+- `ASSET_BUNDLES_ROOT` is wrong, or
+- the `dependencies` file is missing or invalid
+
+`missing texture file`
+
+- the main painting bundle was found
+- one or more related texture bundles are missing or named differently than expected

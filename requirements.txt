@@ -1,2 +1,2 @@
-UnityPy==1.21.2
-Pillow==10.3.0
+UnityPy==1.21.3
+Pillow==12.1.1

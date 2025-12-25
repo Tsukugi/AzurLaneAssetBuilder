@@ -5,9 +5,30 @@ from pathlib import Path
 import re
 import math
 import json
-from argparse import ArgumentParser
+import sys
+import traceback
+from argparse import ArgumentParser, RawDescriptionHelpFormatter
+from datetime import datetime
 
-root = "AssetBundles"
+
+def load_dotenv(dotenv_path=".env"):
+    env_file = Path(dotenv_path)
+    if not env_file.exists():
+        return
+    for raw_line in env_file.read_text(encoding="utf8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_dotenv()
+root = os.environ.get("ASSET_BUNDLES_ROOT", "AssetBundles")
+output_root = Path("output")
 saveMesh = False
 # face offset, I think most of these also exist in the game, only test on CN assets (iOS: $paintinghash$594$3797e24395a3763b)
 face_fix = {
@@ -94,6 +115,37 @@ face_fix = {
 }
 
 
+def log_message(message):
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    print(f"[{timestamp}] {message}")
+
+
+def fail(message, exit_code=1):
+    print(f"Error: {message}", file=sys.stderr)
+    raise SystemExit(exit_code)
+
+
+def validate_asset_root():
+    asset_root = Path(root)
+    if not asset_root.exists():
+        raise FileNotFoundError(
+            f'Asset bundle root "{asset_root}" does not exist. '
+            "Set ASSET_BUNDLES_ROOT in .env or place AssetBundles under the project root."
+        )
+    if not asset_root.is_dir():
+        raise NotADirectoryError(f'Asset bundle root "{asset_root}" is not a directory.')
+    return asset_root
+
+
+def require_bundle_assets(env, bundle_path):
+    if not env.assets:
+        raise FileNotFoundError(
+            f'No Unity assets were loaded from "{bundle_path}". '
+            "Make sure the AssetBundles data exists and the file is a valid Azur Lane asset bundle."
+        )
+    return env.assets[0]
+
+
 def get_id_dict():
     painting2id = {}
     if os.path.exists("ship_skin_template.json") and os.path.exists("ship_data_group.json") and os.path.exists("secretary_special_ship.json"):
@@ -176,8 +228,8 @@ def get_canvas(layer):
         canvas = canvas.crop(new_bbox)
     canvas = canvas.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
     if saveMesh:
-        os.makedirs(Path("output2", "mesh"), exist_ok=True)
-        canvas.save(Path("output2", "mesh", layer["name"] + ".png"))
+        os.makedirs(output_root / "mesh", exist_ok=True)
+        canvas.save(output_root / "mesh" / f"{layer['name']}.png")
     return canvas
 
 
@@ -203,8 +255,9 @@ def get_primary(asset):
 
 def get_dependencies():
     # Returns dependency map linking asset files to their texture files.
-    env = UnityPy.load(str(Path(root, "dependencies")))
-    id, primary = get_primary(env.assets[0])
+    dependencies_path = Path(root, "dependencies")
+    env = UnityPy.load(str(dependencies_path))
+    id, primary = get_primary(require_bundle_assets(env, dependencies_path))
     dependencies = {}
     for m_Value in primary["m_Values"]:
         m_FileName = re.sub(r"^.*?(/painting/.*)?$", r"\g<1>", m_Value["m_FileName"])[1:]
@@ -217,6 +270,95 @@ def get_dependencies():
             #     print('Non-texture file without dependencies:', m_FileName)
             dependencies.setdefault(m_FileName, m_Value["m_Dependencies"])
     return dependencies
+
+
+def list_painting_files():
+    validate_asset_root()
+    painting_root = Path(root, "painting")
+    if not painting_root.exists():
+        raise FileNotFoundError(
+            f'Painting directory "{painting_root}" does not exist. '
+            "Check ASSET_BUNDLES_ROOT and make sure the Azur Lane AssetBundles are available."
+        )
+
+    paintingfiles = []
+    for root2, dirs, files in os.walk(painting_root):
+        for file in files:
+            if not file.endswith("_tex"):
+                paintingfiles.append(file)
+    return sorted(set(paintingfiles))
+
+
+def is_background_layer(layer_name, painting_name):
+    return layer_name == f"{painting_name}_bj" or layer_name.endswith("_bj") or "_bj_" in layer_name
+
+
+def read_logged_ok_entries(log_path):
+    if not log_path.exists():
+        return set()
+
+    completed = set()
+    with open(log_path, "r", encoding="utf8") as log_file:
+        for line in log_file:
+            if line.startswith("OK "):
+                completed.add(line[3:].strip())
+    return completed
+
+
+def run_all_paintings(id_dict, debug, log_path=output_root / "all.log", render_mode="full"):
+    paintingfiles = list_painting_files()
+    completed = read_logged_ok_entries(log_path)
+    pending_files = [file for file in paintingfiles if file not in completed]
+    os.makedirs(log_path.parent, exist_ok=True)
+
+    success_count = 0
+    failure_count = 0
+    skipped_count = len(paintingfiles) - len(pending_files)
+    with open(log_path, "a", encoding="utf8") as log_file:
+        if log_file.tell() > 0:
+            log_file.write("\n")
+        log_file.write(f"all run started: {datetime.now().isoformat()}\n")
+        log_file.write(f"mode: {render_mode}\n")
+        log_file.write(f"asset root: {root}\n")
+        log_file.write(f"entries: {len(paintingfiles)}\n\n")
+        log_file.write(f"skipped already OK: {skipped_count}\n")
+        log_file.write(f"remaining to try: {len(pending_files)}\n\n")
+        log_message(f"{render_mode} batch started: total={len(paintingfiles)}, skipped={skipped_count}, remaining={len(pending_files)}")
+
+        for index, file in enumerate(pending_files, start=1):
+            try:
+                log_message(f"[{index}/{len(pending_files)}] processing {file}")
+                wrapped(file, id_dict, debug, render_mode=render_mode)
+                log_file.write(f"OK {file}\n")
+                log_file.flush()
+                success_count += 1
+                log_message(f"[{index}/{len(pending_files)}] OK {file}")
+            except Exception as exc:
+                failure_count += 1
+                log_message(f"[{index}/{len(pending_files)}] FAIL {file}: {exc}")
+                log_file.write(f"FAIL {file}: {exc}\n")
+                log_file.write(traceback.format_exc())
+                log_file.write("\n")
+                log_file.flush()
+
+        log_file.write("\n")
+        log_file.write(f"summary ok={success_count} fail={failure_count} skipped={skipped_count}\n")
+
+    log_message(f"{render_mode} batch complete: ok={success_count}, fail={failure_count}, skipped={skipped_count}, log={log_path}")
+
+
+def get_output_filename(painting_name, id_dict):
+    if not id_dict:
+        return painting_name
+    normalized = (
+        painting_name.replace("_wjz", "")
+        .replace("_hx", "")
+        .replace("_ex", "")
+        .replace("_idolns", "_idol")
+        .replace("_npc", "__nnpc")
+        .replace("_n", "")
+    )
+    return id_dict.get(normalized, "999999") + "_" + painting_name
 
 
 def get_layers(asset, textures, layers={}, id=None, parent=None):
@@ -325,7 +467,7 @@ def get_layers(asset, textures, layers={}, id=None, parent=None):
             get_layers(asset, textures, layers, child_id, id)
 
 
-def wrapped(painting_name, id_dict={}, debug=False):
+def wrapped(painting_name, id_dict={}, debug=False, render_mode="full"):
     if "_tex" in painting_name:
         print('Please enter the filename without the "_tex" suffix.')
         return
@@ -342,9 +484,10 @@ def wrapped(painting_name, id_dict={}, debug=False):
     ]
     textures = UnityPy.load(*["{}/{}".format(root, fn) for fn in list(set(depfiles or []) | set(depfiles_ex))])
 
-    env = UnityPy.load(str(Path(root, "painting", painting_name)))
+    painting_path = Path(root, "painting", painting_name)
+    env = UnityPy.load(str(painting_path))
     layers = {}
-    get_layers(env.assets[0], textures, layers)
+    get_layers(require_bundle_assets(env, painting_path), textures, layers)
 
     def get_position_box(layer, x=None, y=None, w=None, h=None):
         if x is None or y is None:
@@ -400,7 +543,16 @@ def wrapped(painting_name, id_dict={}, debug=False):
             layer["box"][3] = custom_round(layer["box"][1]) + layer["box"][3] - layer["box"][1]
             layer["box"][0] = custom_round(layer["box"][0])
             layer["box"][1] = custom_round(layer["box"][1])
-    boxes = [layer["box"] for layer in layers.values() if "size" in layer]
+    def include_layer(layer):
+        if "size" not in layer:
+            return False
+        if render_mode == "background":
+            return is_background_layer(layer["name"], painting_name)
+        return True
+
+    boxes = [layer["box"] for layer in layers.values() if include_layer(layer)]
+    if not boxes:
+        raise ValueError(f'No layers matched mode "{render_mode}" for "{painting_name}".')
     if boxes:
         x0, y0 = min(box[0] for box in boxes), min(box[1] for box in boxes)
         x1, y1 = max(box[2] for box in boxes), max(box[3] for box in boxes)
@@ -431,6 +583,8 @@ def wrapped(painting_name, id_dict={}, debug=False):
     canvases = []
     for i in layers:
         layer = layers[i]
+        if not include_layer(layer):
+            continue
         if "mesh" in layer and "texture" in layer:
             canvas = get_canvas(layer)
             canvas = canvas.resize(
@@ -444,8 +598,8 @@ def wrapped(painting_name, id_dict={}, debug=False):
         elif "texture" in layer:
             canvas = layer["texture"].image.convert("RGBA")
             if saveMesh:
-                os.makedirs(Path("output2", "mesh"), exist_ok=True)
-                canvas.save(Path("output2", "mesh", layer["name"] + ".png"))
+                os.makedirs(output_root / "mesh", exist_ok=True)
+                canvas.save(output_root / "mesh" / f"{layer['name']}.png")
             canvas = canvas.resize(
                 (
                     custom_round((layer["box"][2] - layer["box"][0]) or canvas.width),
@@ -461,21 +615,28 @@ def wrapped(painting_name, id_dict={}, debug=False):
             canvas = "face_sub"
             canvases.append([canvas, layer])
 
-    os.makedirs("output2", exist_ok=True)
+    os.makedirs(output_root, exist_ok=True)
     face0_flag = False
-    faces = UnityPy.load(str(Path(root, "paintingface", painting_name.replace("_npc", "__nnpc").replace("_n", "").replace("_ex", ""))))
-    if len(faces.assets) == 0 and "_hx" in painting_name:
-        faces = UnityPy.load(str(Path(root, "paintingface", painting_name.replace("_hx", "").replace("_npc", "__nnpc").replace("_n", "").replace("_ex", ""))))
-    if len(faces.assets) == 0 and "_wjz" in painting_name:
-        faces = UnityPy.load(str(Path(root, "paintingface", painting_name.replace("_hx", "").replace("_npc", "__nnpc").replace("_n", "").replace("_ex", "").replace("_wjz", ""))))
-    if len(faces.assets) == 0 and "_idolns" in painting_name:
-        faces = UnityPy.load(str(Path(root, "paintingface", painting_name.replace("_hx", "").replace("_npc", "__nnpc").replace("_n", "").replace("_ex", "").replace("_idolns", "_idol"))))
-    filename = painting_name
-    if id_dict:
-        filename = (
-            id_dict.get(painting_name.replace("_wjz", "").replace("_hx", "").replace("_ex", "").replace("_idolns", "_idol").replace("_npc", "__nnpc").replace("_n", ""), "999999") + "_" + painting_name
-        )
-    if len(faces.assets) != 0:
+    faces = None
+    if render_mode == "full":
+        face_path = Path(root, "paintingface", painting_name.replace("_npc", "__nnpc").replace("_n", "").replace("_ex", ""))
+        faces = UnityPy.load(str(face_path))
+        if len(faces.assets) == 0 and "_hx" in painting_name:
+            face_path = Path(root, "paintingface", painting_name.replace("_hx", "").replace("_npc", "__nnpc").replace("_n", "").replace("_ex", ""))
+            faces = UnityPy.load(str(face_path))
+        if len(faces.assets) == 0 and "_wjz" in painting_name:
+            face_path = Path(root, "paintingface", painting_name.replace("_hx", "").replace("_npc", "__nnpc").replace("_n", "").replace("_ex", "").replace("_wjz", ""))
+            faces = UnityPy.load(str(face_path))
+        if len(faces.assets) == 0 and "_idolns" in painting_name:
+            face_path = Path(root, "paintingface", painting_name.replace("_hx", "").replace("_npc", "__nnpc").replace("_n", "").replace("_ex", "").replace("_idolns", "_idol"))
+            faces = UnityPy.load(str(face_path))
+    filename = get_output_filename(painting_name, id_dict)
+    if render_mode == "background":
+        output_dir = output_root / "bg"
+        os.makedirs(output_dir, exist_ok=True)
+    else:
+        output_dir = output_root
+    if render_mode == "full" and len(faces.assets) != 0:
         face_sub = {}
         for value in faces.assets[0].values():
             if value.type.name == "Texture2D":
@@ -520,7 +681,7 @@ def wrapped(painting_name, id_dict={}, debug=False):
                     if layer["rotation"]["z"] != 0:
                         angle_rad = 2 * math.atan2(layer["rotation"]["z"], layer["rotation"]["w"])
                         w, h = canvas.size
-                        canvas = canvas.rotate(-math.degrees(angle_rad), expand=True, resample=Image.BICUBIC)
+                        canvas = canvas.rotate(-math.degrees(angle_rad), expand=True, resample=Image.BILINEAR)
                         new_w, new_h = canvas.size
                         px, py = layer["pivot"]["x"] * w, layer["pivot"]["y"] * h
                         dx, dy = px - w / 2, py - h / 2
@@ -537,8 +698,8 @@ def wrapped(painting_name, id_dict={}, debug=False):
                     bbox = copy.getbbox()
                     if bbox:
                         copy = copy.crop(bbox)
-                copy.save("output2/{}.png".format(filename + "." + face.m_Name))
-    else:
+                copy.save(str(output_dir / f"{filename}.{face.m_Name}.png"))
+    elif render_mode == "full":
         print(painting_name, "no face found\n")
         face0_flag = True
     for canvaslayer in canvases:
@@ -549,7 +710,7 @@ def wrapped(painting_name, id_dict={}, debug=False):
         if layer["rotation"]["z"] != 0:
             angle_rad = 2 * math.atan2(layer["rotation"]["z"], layer["rotation"]["w"])
             w, h = canvas.size
-            canvas = canvas.rotate(-math.degrees(angle_rad), expand=True, resample=Image.BICUBIC)
+            canvas = canvas.rotate(-math.degrees(angle_rad), expand=True, resample=Image.BILINEAR)
             new_w, new_h = canvas.size
             px, py = layer["pivot"]["x"] * w, layer["pivot"]["y"] * h
             dx, dy = px - w / 2, py - h / 2
@@ -561,34 +722,82 @@ def wrapped(painting_name, id_dict={}, debug=False):
             master = new_master
         master.alpha_composite(canvas, (custom_round(layer["box"][0]), custom_round(layer["box"][1])))
     master = master.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    if face0_flag:
-        master.save("output2/{}.png".format(filename))
+    if render_mode == "background":
+        master.save(str(output_dir / f"{filename}.png"))
+    elif face0_flag:
+        master.save(str(output_dir / f"{filename}.png"))
     else:
-        master.save("output2/{}.png".format(filename + ".0"))
+        master.save(str(output_dir / f"{filename}.0.png"))
 
 
 if __name__ == "__main__":
-    parser = ArgumentParser()
-    parser.add_argument("file", nargs="?", help="the name of the painting assetbundle file")
+    parser = ArgumentParser(
+        description="Reconstruct Azur Lane painting images from Unity AssetBundles.",
+        epilog=(
+            "Examples:\n"
+            "  python main.py list\n"
+            "  python main.py run changfeng_2\n"
+            "  python main.py all\n"
+            "\n"
+            "Input root:\n"
+            "  Uses ASSET_BUNDLES_ROOT from .env when set.\n"
+            "  Otherwise defaults to ./AssetBundles"
+        ),
+        formatter_class=RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="print full tracebacks for failures",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("list", help="print available painting bundle names")
+    subparsers.add_parser("all", help="process all paintings and resume from output/all.log")
+
+    run_parser = subparsers.add_parser("run", help="process one painting or all paintings")
+    run_parser.add_argument("name", nargs="?", help="painting bundle name, for example changfeng_2")
+    run_parser.add_argument("--all", action="store_true", help="process all paintings and resume from output/all.log")
+
+    bg_parser = subparsers.add_parser("bg", help="extract background layers for one painting or all paintings")
+    bg_parser.add_argument("name", nargs="?", help="painting bundle name, for example changfeng_2")
+    bg_parser.add_argument("--all", action="store_true", help="extract backgrounds for all paintings and resume from output/bg-all.log")
+
     args = parser.parse_args()
 
     id_dict = get_id_dict()
+    command = args.command or "all"
 
-    debug = False
-    mp = False
-
-    if args.file:
-        wrapped(args.file, id_dict, debug)
-    else:
-        paintingfiles = []
-        for root2, dirs, files in os.walk(Path(root, "painting")):
+    try:
+        validate_asset_root()
+        if command == "list":
+            files = list_painting_files()
+            log_message(f"found {len(files)} painting bundles in {Path(root, 'painting')}")
             for file in files:
-                if file[-4:] != "_tex":
-                    paintingfiles.append(file)
-        if mp:
-            import multiprocessing
-            from functools import partial
-            multiprocessing.Pool().map(partial(wrapped, id_dict=id_dict, debug=debug), paintingfiles)
+                print(file)
+        elif command == "run":
+            if args.all:
+                run_all_paintings(id_dict, args.debug)
+            elif args.name:
+                log_message(f"processing {args.name}")
+                wrapped(args.name, id_dict, args.debug)
+                log_message(f"done {args.name}")
+            else:
+                fail('The "run" command requires a name or --all.')
+        elif command == "bg":
+            if args.all:
+                run_all_paintings(id_dict, args.debug, log_path=output_root / "bg-all.log", render_mode="background")
+            elif args.name:
+                log_message(f"extracting background for {args.name}")
+                wrapped(args.name, id_dict, args.debug, render_mode="background")
+                log_message(f"background done {args.name}")
+            else:
+                fail('The "bg" command requires a name or --all.')
+        elif command == "all":
+            run_all_paintings(id_dict, args.debug)
         else:
-            for file in paintingfiles:
-                wrapped(file, id_dict, debug)
+            fail(f"Unknown command: {command}")
+    except Exception as exc:
+        if args.debug:
+            traceback.print_exc()
+        fail(str(exc))
